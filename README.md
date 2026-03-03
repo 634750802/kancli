@@ -14,6 +14,18 @@ So we run db9 inside an Ubuntu 24.04 Docker container.
 
 ## Quick start (container)
 
+### One-liner runner
+
+This repo includes `./kancli.sh` which wraps docker + build + run.
+
+Example:
+
+```bash
+./kancli.sh --db <DB9_DB_ID> -- --help
+./kancli.sh --db <DB9_DB_ID> -- init
+./kancli.sh --db <DB9_DB_ID> -- board list
+```
+
 ### 1) Build dev image
 
 ```bash
