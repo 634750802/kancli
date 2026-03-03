@@ -55,7 +55,8 @@ async function main() {
     .description("Initialize database schema")
     .action(
       handler(async () => {
-        const schemaPath = path.join(__dirname, "sql", "schema.sql");
+        // dist/ does not include schema.sql (we keep SQL in src/ and reference it via project root)
+        const schemaPath = path.resolve(process.cwd(), "src", "sql", "schema.sql");
         const out = await sqlFile(schemaPath, opts);
         printResult(out || "Schema initialized.");
       })
@@ -186,27 +187,32 @@ async function main() {
         );
         const status = parseValue(statusSchema, options.status, "status");
 
-        const out = await sqlQuery(
-          `WITH target_column AS (
-             SELECT id, board_id
-             FROM board_columns
-             WHERE id = ${columnId}
-           ),
-           next_position AS (
-             SELECT COALESCE(MAX(position) + 1, 0) AS value
-             FROM tasks
-             WHERE column_id = ${columnId}
-           )
-           INSERT INTO tasks (board_id, column_id, title, description, status, position)
-           SELECT target_column.board_id, target_column.id,
-                  ${escapeLiteral(title)}, ${escapeLiteral(description)},
-                  ${escapeLiteral(status)}::task_status,
-                  next_position.value
-           FROM target_column
-           CROSS JOIN next_position
-           RETURNING id, board_id, column_id, title, status, position;`,
-          opts
-        );
+        const out = await withTransaction(async (q) => {
+          const posOut = await q(
+            `SELECT COALESCE(MAX(position) + 1, 0) AS next_position FROM tasks WHERE column_id = ${columnId};`
+          );
+          const posRows = parsePsqlLike(posOut);
+          const nextPos = Number(posRows[0]?.next_position ?? 0);
+
+          // Lookup board_id for the column
+          const colOut = await q(
+            `SELECT board_id FROM board_columns WHERE id = ${columnId};`
+          );
+          const colRows = parsePsqlLike(colOut);
+          const boardId = Number(colRows[0]?.board_id);
+          if (!boardId) {
+            throw new Error(`Column ${columnId} not found.`);
+          }
+
+          return q(
+            `INSERT INTO tasks (board_id, column_id, title, description, status, position)
+             VALUES (${boardId}, ${columnId}, ${escapeLiteral(title)}, ${escapeLiteral(
+              description
+            )}, ${escapeLiteral(status)}::public.task_status, ${nextPos})
+             RETURNING id, board_id, column_id, title, status, position;`
+          );
+        }, opts);
+
         printResult(out);
       })
     );
@@ -225,7 +231,7 @@ async function main() {
             : parseValue(statusSchema, options.status, "status");
 
         const filter = status
-          ? `AND t.status = ${escapeLiteral(status)}::task_status`
+          ? `AND t.status = ${escapeLiteral(status)}::public.task_status`
           : "";
 
         const out = await sqlQuery(
@@ -270,14 +276,21 @@ async function main() {
               ? `(SELECT COALESCE(MAX(position) + 1, 0) FROM tasks WHERE column_id = ${columnId})`
               : String(requestedPosition);
 
-          // Move and update board_id to match destination column
+          // db9 SQL frontend seems to not support UPDATE ... WITH.
+          // So we do it in 2 steps.
+          const boardOut = await q(
+            `SELECT board_id FROM board_columns WHERE id = ${columnId};`
+          );
+          const boardRows = parsePsqlLike(boardOut);
+          const boardId = Number(boardRows[0]?.board_id);
+          if (!boardId) {
+            throw new Error(`Column ${columnId} not found.`);
+          }
+
           return q(
-            `WITH dest AS (
-               SELECT id, board_id FROM board_columns WHERE id = ${columnId}
-             )
-             UPDATE tasks
+            `UPDATE tasks
              SET column_id = ${columnId},
-                 board_id = (SELECT board_id FROM dest),
+                 board_id = ${boardId},
                  position = ${destPosSql},
                  updated_at = NOW()
              WHERE id = ${taskId}
@@ -298,7 +311,7 @@ async function main() {
         const taskId = parseValue(idSchema, taskIdRaw, "task id");
         const out = await sqlQuery(
           `UPDATE tasks
-           SET status = 'done'::task_status,
+           SET status = 'done'::public.task_status,
                updated_at = NOW()
            WHERE id = ${taskId}
            RETURNING id, board_id, column_id, title, status, updated_at;`,
